@@ -15,7 +15,7 @@ import MLXToolKit
 //   - fibo-2-edit-turbo (0.2.0): instruction editing only, distilled from Dev to 4 steps without guidance.
 // Both read structured JSON captions (Bria's VGL); a short description or a plain instruction works too.
 //   - rmbg-3 (0.3.0): Bria's RMBG 3.0, Edit Turbo fine-tuned and distilled to render an alpha matte. image.matte
-//     only: one fixed instruction, 4 steps, no prompt and no options but a seed.
+//     only: one fixed instruction, 4 steps, no prompt and no options but a seed (`x-fibo2.seed`, 0.3.1).
 //
 // The weights are non-commercial, so Gaea makes the models named-only and opt-in by itself; the offers say named-only
 // too (AB-D-0226: a plugin may carry such a model, with its terms shown). Three lanes each, one per DiT quant, all made
@@ -189,11 +189,6 @@ struct Shared {
                                         param: "negative_prompt"))
             }
         }
-        if job.param("prompt_enhance")?.stringValue == "on" {
-            warnings.append(Warning(code: "prompt_enhance_ignored",
-                                    message: "No prompt-enhance profile writes Fibo 2.0's structured captions yet; the prompt goes as typed.",
-                                    param: "prompt_enhance"))
-        }
         // Image profile §2: a request without a seed still gets one, reported in effective.
         seed = job.seed ?? UInt64.random(in: 0..<(1 << 31))
     }
@@ -297,23 +292,45 @@ public struct MatteCall: Sendable {
                        metaData: seed == Fibo2Matte.defaultSeed ? [:] : [Fibo2MetaKeys.seed: .int(Int(seed))])
     }
 
-    public var effective: [String: JSONValue] { ["x-fibo2.kind": .string(kind.rawValue), "seed": .int(Int64(seed))] }
+    /// `seed` is where a host reads the seed that ran (Image profile §2); `x-fibo2.seed` is the option under its own name.
+    public var effective: [String: JSONValue] {
+        ["x-fibo2.kind": .string(kind.rawValue), "seed": .int(Int64(seed)), "x-fibo2.seed": .int(Int64(seed))]
+    }
+}
+
+/// The largest matte seed: the package carries it as an Int.
+public let maxMatteSeed = UInt64(Int32.max)
+
+/// The seed an image.matte runs with. MES image.matte has no `seed` parameter, so through Gaea it travels as the
+/// extension `x-fibo2.seed` (AB-A-0328); a GPP host that sends the job's own `seed` is still honoured. The extension
+/// wins when both are sent. Neither = the model card's 0.
+func matteSeed(_ job: Job) throws -> UInt64 {
+    if let value = job.param("x-fibo2.seed") {
+        guard case .int(let n) = value, n >= 0, UInt64(n) <= maxMatteSeed else {
+            throw GPPError(.invalidRequest, "x-fibo2.seed is a whole number from 0 to \(maxMatteSeed).",
+                           detail: ["param": "x-fibo2.seed"])
+        }
+        return UInt64(n)
+    }
+    let seed = job.seed ?? Fibo2Matte.defaultSeed
+    guard seed <= maxMatteSeed else {
+        throw GPPError(.invalidRequest, "seed is at most \(maxMatteSeed).", detail: ["param": "seed"])
+    }
+    return seed
 }
 
 /// MES image.matte with RMBG 3.0: the matte of whatever the model takes for the subject, as a grey PNG `mask` the
 /// picture's size (white = keep). Gaea makes `extract` from it. The model has one instruction and one setting, so
-/// there is nothing to tune: `x-fibo2.kind` `binary` thresholds the matte, and a `seed` other than 0 redraws it.
+/// there is nothing to tune: `x-fibo2.kind` `binary` thresholds the matte, and an `x-fibo2.seed` other than 0 redraws
+/// it.
 func matte() -> EngineOperation {
     EngineOperation("image.matte", outputNames: ["matte": "mask"]) { job in
-        var call = MatteCall(seed: job.seed ?? Fibo2Matte.defaultSeed)
+        var call = MatteCall(seed: try matteSeed(job))
         if let kind = job.param("x-fibo2.kind")?.stringValue {
             guard let k = Matte.Kind(rawValue: kind) else {
                 throw GPPError(.invalidRequest, "x-fibo2.kind is softAlpha or binary.", detail: ["param": "x-fibo2.kind"])
             }
             call.kind = k
-        }
-        guard call.seed <= UInt64(Int32.max) else {
-            throw GPPError(.invalidRequest, "seed is at most \(Int32.max).", detail: ["param": "seed"])
         }
         return [EngineCall(call.request(try job.image("image")), effective: call.effective)]
     }
@@ -360,6 +377,11 @@ let matteParams: JSONValue = [
             "type": "string", "enum": ["softAlpha", "binary"], "default": "softAlpha",
             "description": "softAlpha keeps the grey of hair, fur and motion blur. binary thresholds the matte at half.",
             "x-mes-ui": ["widget": "picker", "label": "Matte", "advanced": true]],
+        "x-fibo2.seed": [
+            "type": "integer", "minimum": 0, "maximum": .int(Int64(maxMatteSeed)), "default": 0,
+            "description": .string("The noise seed. 0, the model card's, gives the same matte for the same picture. Another "
+                + "one redraws a matte that came out broken (rare: an empty one, a dropped object)."),
+            "x-mes-ui": ["widget": "seed", "label": "Seed", "advanced": true]],
     ],
 ]
 let matteOfferModel: JSONValue = [
@@ -370,7 +392,7 @@ let matteOfferModel: JSONValue = [
         + "what the subject is: every person of a group, the holes in mesh and spokes, cast shadows left out, product "
         + "text kept. An 8.1B model, so seconds a picture where BiRefNet takes a fraction of one: for the hard pictures. "
         + "The matte is rendered at about one megapixel and resized to the picture. Glass, veils and smoke tend to come "
-        + "out opaque. A matte that came out broken (rare) can be redrawn with another seed; 0 is the default."),
+        + "out opaque. A matte that came out broken (rare) can be redrawn with another x-fibo2.seed; 0 is the default."),
 ]
 
 let limits = PluginManifest.Limits(maxPixels: maxPixels, minSide: minSide, sizeMultiple: grid)
@@ -443,7 +465,7 @@ func offerModel(_ model: Model, edit: Bool) -> JSONValue {
 
 public let fibo2Plugin = GaeaPluginDefinition(
     id: "com.xocialize.gaea.fibo2",
-    version: "0.3.0",
+    version: "0.3.1",
     minGaea: "1.9.0",
     team: "CFZS6RXUCP",
     repo: "https://github.com/xocialize-code/gaea-plugin-fibo2",

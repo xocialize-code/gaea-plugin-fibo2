@@ -52,7 +52,8 @@ import Testing
         // Without guidance there is no negative pass.
         let unguided = try Shared(job("image.generate", ["negative_prompt": "blurry"], model: ["x-fibo2.guidance": 1]))
         #expect(unguided.negative == nil && unguided.warnings.map(\.code) == ["negative_prompt_ignored"])
-        #expect(try Shared(job("image.generate", ["prompt_enhance": "on"])).warnings.map(\.code) == ["prompt_enhance_ignored"])
+        // Gaea's normalizer rewrites the prompt and reports it; the worker says nothing about prompt_enhance (AB-A-0304).
+        #expect(try Shared(job("image.generate", ["prompt_enhance": "on"])).warnings.isEmpty)
         #expect(try Shared(job("image.generate", seed: nil)).seed < (1 << 31))
     }
 
@@ -91,18 +92,35 @@ import Testing
         let image = Image(format: .png, data: Data([1]))
         let plain = MatteCall().request(image)
         #expect(plain.preferredKind == .softAlpha && plain.metaData.isEmpty)
-        #expect(MatteCall().effective == ["x-fibo2.kind": "softAlpha", "seed": 0])
+        #expect(MatteCall().effective == ["x-fibo2.kind": "softAlpha", "seed": 0, "x-fibo2.seed": 0])
         let asked = MatteCall(kind: .binary, seed: 9)
         #expect(asked.request(image).preferredKind == .binary)
         #expect(asked.request(image).metaData[Fibo2MetaKeys.seed] == .int(9))
-        #expect(asked.effective == ["x-fibo2.kind": "binary", "seed": 9])
+        #expect(asked.effective == ["x-fibo2.kind": "binary", "seed": 9, "x-fibo2.seed": 9])
         #expect(configuration(.rmbg, quant: .int8).variant == .rmbg)
         #expect(Model.rmbg.id == "rmbg-3" && !Model.rmbg.generates)
     }
 
+    /// MES image.matte has no `seed`, so through Gaea the redraw seed is the extension `x-fibo2.seed` (AB-A-0328).
+    @Test func aMatteSeedTravelsAsAnExtension() throws {
+        func matteJob(model: [String: JSONValue] = [:], seed: UInt64? = nil) throws -> Job {
+            try job("image.matte", model: model, text: nil, seed: seed)
+        }
+        #expect(try matteSeed(matteJob()) == 0)
+        #expect(try matteSeed(matteJob(model: ["x-fibo2.seed": 7])) == 7)
+        // A GPP host that sends the job's own seed is still honoured; the extension wins when both are sent.
+        #expect(try matteSeed(matteJob(seed: 5)) == 5)
+        #expect(try matteSeed(matteJob(model: ["x-fibo2.seed": 7], seed: 5)) == 7)
+        #expect(try matteSeed(matteJob(model: ["x-fibo2.seed": .int(Int64(Int32.max))])) == maxMatteSeed)
+        for bad: JSONValue in [-1, .int(Int64(Int32.max) + 1), 1.5, "7", true] {
+            #expect(throws: GPPError.self) { try matteSeed(matteJob(model: ["x-fibo2.seed": bad])) }
+        }
+        #expect(throws: GPPError.self) { try matteSeed(matteJob(seed: UInt64(Int32.max) + 1)) }
+    }
+
     @Test func theManifestOffersThreeNamedOnlyNonCommercialModels() throws {
         let manifest = try fibo2Plugin.manifest()
-        #expect(manifest.version == "0.3.0" && manifest.minGaea == "1.9.0")
+        #expect(manifest.version == "0.3.1" && manifest.minGaea == "1.9.0")
         #expect(manifest.models.map(\.id) == ["fibo-2-dev", "fibo-2-edit-turbo", "rmbg-3"])
         for model in manifest.models {
             #expect(model.lanes.map(\.id) == ["bf16", "int8", "int4"] && model.lanes[0].default)
@@ -143,6 +161,9 @@ import Testing
         let matte = manifest.offers[3]
         #expect(matte.supports == nil && matte.limits?.maxImages == 1 && matte.limits?.maxPixels == 8192 * 8192)
         #expect(matte.params?["properties"]?["x-fibo2.kind"]?["default"] == "softAlpha")
+        let seed = matte.params?["properties"]?["x-fibo2.seed"]
+        #expect(seed?["type"] == "integer" && seed?["default"] == 0 && seed?["minimum"] == 0)
+        #expect(seed?["maximum"] == .int(Int64(Int32.max)) && seed?["x-mes-ui"]?["widget"] == "seed")
         #expect(matte.model["license"]?["notice"]?.stringValue?.contains("briaai/RMBG-3.0") == true)
         #expect(manifest.engine?.contract == MLXEngineRelease.contract)
     }

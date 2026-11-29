@@ -15,7 +15,7 @@ import MLXToolKit
 //
 // --image (repeatable, 1–5) makes it an image.edit with the prompt as the instruction; without --width and --height
 // the package draws at the size trained for the first image's aspect ratio, as in the worker.
-// With --model rmbg-3 one --image makes it an image.matte: --seed (default 0) and --binary are its only options, and
+// With --model rmbg-3 one --image makes it an image.matte: --seed (default 0; x-fibo2.seed) and --binary are its only options, and
 // --out gets the grey matte.
 
 var args = Array(CommandLine.arguments.dropFirst())

@@ -30,10 +30,15 @@ and a notice, so a user sees the terms before using it. This is a plugin, not a 
 - **Prompts.** Fibo 2.0 was trained on structured JSON captions ([VGL](https://docs.bria.ai/vgl)): `short_description`,
   `objects`, `background_setting`, `lighting`, `aesthetics`, `photographic_characteristics`, `style_medium`, and
   `text_render` for text to draw. Send that JSON as the prompt for the control the model is known for. A short plain
-  description works too, with less control. No prompt-enhance profile writes these captions yet: `prompt_enhance: on`
-  is reported `prompt_enhance_ignored`.
-- **Edit instructions** go as typed. Or send JSON with `edit_instruction` and the result's caption under
-  `structured_caption`.
+  description works too, with less control.
+- **Prompt enhance** (`image.generate`). With
+  [gaea-plugin-prompt-enhance](https://github.com/xocialize-code/gaea-plugin-prompt-enhance) 0.1.2 or later in Gaea, a
+  plain prompt for `fibo-2-dev` under `prompt_enhance` `auto` or `on` is rewritten into one VGL caption before it
+  reaches the model. Gaea reports the caption in `effective.prompt`, with `prompt_rewritten`. A prompt that is already
+  JSON goes as typed, and `off` sends the text as typed. The rewrite takes about a minute and a half. The worker
+  itself never rewrites a prompt.
+- **Edit instructions** go as typed: through Gaea, prompt enhance doesn't rewrite an edit instruction yet. Or send
+  JSON with `edit_instruction` and the result's caption under `structured_caption`.
 - **Sizes.** Multiples of 16, at most about 1.1 megapixels: the area the model was trained at (1024×1024, 1424×800,
   1248×832). A larger size is scaled down and reported `size_snapped`. An edit without a size is drawn at the size
   trained for the first image's aspect ratio, so that image is cropped to the ratio, not stretched.
@@ -68,14 +73,17 @@ person of a group, clears the holes in mesh and spokes, and leaves a cast shadow
 - **Nothing to tune.** The model was trained on one instruction and runs 4 steps without guidance. There is no
   prompt, and two options:
   - `x-fibo2.kind`: `softAlpha` (default) or `binary`, the matte thresholded at half.
-  - `seed`: 0 by default, so the same picture gives the same matte. Bria reports rare broken mattes (an empty one, a
-    dropped object); another seed redraws it.
+  - `x-fibo2.seed` (0.3.1): 0 by default, so the same picture gives the same matte. Bria reports rare broken mattes
+    (an empty one, a dropped object); another seed redraws it. It is an extension because MES `image.matte` has no
+    `seed`: through Gaea, send it under the request's `extensions`. The seed that ran is reported in `effective`,
+    as `seed` and as `x-fibo2.seed`.
 - **Any size in, up to 8192×8192.** The model sees the picture at about one megapixel, and the matte is resized to
   the picture. On a large picture its edges are softer than the pixels.
 - **The whole frame.** The picture is stretched to the size the model was trained at for its aspect ratio (a few
   pixels in 1024 at most), and the matte is stretched back. The model card's snippet crops the picture to that size
   instead, which leaves the cut-off strips without a matte.
-- **Time:** about 20 s a picture on an M5 Max (16 s of denoising), on every lane. BiRefNet, Gaea's default matte,
+- **Time:** about 20 s a picture on an M5 Max (16 s of denoising), on every lane; 35 to 55 s when
+  another model is working on the GPU, again on every lane, so a smaller lane saves memory, not time. BiRefNet, Gaea's default matte,
   takes a fraction of a second: RMBG 3.0 is for the pictures that one gets wrong.
 - **Lanes** agree: on a 5071×3294 photo, int8 moved 0.007 % of the pixels across the half-way line against bf16, and
   int4 0.06 %.
@@ -177,7 +185,8 @@ CHECK_MODELS_ROOT=<a models root holding briaai/Fibo-2.0-dev> scripts/check-plug
 
 `check-plugin.sh` generates one 512² image with the int8 lane in 8 steps, with every `.build` folder hidden so MLX
 can find its metallib only inside the bundle. When the root also holds `briaai/RMBG-3.0`, it then mattes the fox
-fixture with `rmbg-3`. A control then shows that the bare worker, outside the bundle, can't.
+fixture with `rmbg-3` and `x-fibo2.seed` 7, and checks that seed 7 is the one that ran. A control then shows that
+the bare worker, outside the bundle, can't.
 `scripts/release.sh` builds, checks, notarizes with the fleet's `mlx-notary` profile, and publishes the GitHub release.
 See the [demo plugin](https://github.com/xocialize-code/gaea-plugin-demo) for signing, notarization and CI secrets.
 
