@@ -12,7 +12,8 @@ import Testing
         .appending(path: "Fixtures/fox.png")
 
     func job(_ operation: String, _ params: [String: JSONValue] = [:], model: [String: JSONValue] = [:],
-             text: (String, String)? = ("prompt", "a red fox in the snow"), images: [URL] = [], seed: UInt64? = 7) throws -> Job {
+             text: (String, String)? = ("prompt", "a red fox in the snow"), images: [URL] = [], mask: URL? = nil,
+             seed: UInt64? = 7) throws -> Job {
         var inputs: [String: [URL]] = [:]
         if let (name, value) = text {
             let url = FileManager.default.temporaryDirectory.appending(path: "fibo2-test-\(UUID().uuidString).txt")
@@ -20,6 +21,7 @@ import Testing
             inputs[name] = [url]
         }
         if !images.isEmpty { inputs["images"] = images }
+        if let mask { inputs["mask"] = [mask] }
         return Job(requestID: "r", job: "job_1", operation: operation, model: modelID, lane: "bf16", inputs: inputs,
                    params: params, modelParams: model, adapters: [], seed: seed, outputDir: URL(fileURLWithPath: "/tmp"))
     }
@@ -74,6 +76,106 @@ import Testing
         #expect(Fibo2Envelope.violation(width: trained.width, height: trained.height, imageCount: 1) == nil)
     }
 
+    /// A grey picture with a white square in it, as a mask for a `width` × `height` picture.
+    func maskFile(width: Int, height: Int) throws -> URL {
+        var rgb = [UInt8](repeating: 0, count: width * height * 3)
+        for y in (height / 4)..<(height / 2) {
+            for x in (width / 4)..<(width / 2) { for c in 0..<3 { rgb[(y * width + x) * 3 + c] = 255 } }
+        }
+        let url = FileManager.default.temporaryDirectory.appending(path: "fibo2-mask-\(UUID().uuidString).png")
+        try Fibo2RGBImage(rgb: rgb, width: width, height: height).pngData().write(to: url)
+        return url
+    }
+
+    /// Gaea's image.fill and image.extend for a `masked_edit` offer: an image.edit with a `mask` input (AB-A-0353).
+    @Test func aMaskedEditStretchesThePictureAndItsMaskToTheSizeAsked() throws {
+        let input = try #require(orientedPixelSize(of: Self.fox))
+        let mask = try maskFile(width: input.0, height: input.1)
+        // The size Gaea asks: the picture's, fitted to the offer's limits. Here a size off the picture's ratio by the grid.
+        let asked = try plan((input.0 * 2 - 20, input.1 * 2))
+        let call = try #require(try edit(.editTurbo).calls(job("image.edit", ["size": ["width": .int(Int64(asked.width)),
+                                                                                    "height": .int(Int64(asked.height))]],
+                                                               text: ("instruction", "a red mug"), images: [Self.fox], mask: mask)).first)
+        let request = try #require(call.request as? IEditRequest)
+        #expect(request.width == asked.width && request.height == asked.height && request.prompt == "a red mug")
+        #expect(call.effective["size"] == ["width": .int(Int64(asked.width)), "height": .int(Int64(asked.height))])
+        // The whole frame, at the output size: the package's cover-and-crop has nothing left to cut.
+        let picture = try Fibo2RGBImage.read(data: try #require(request.images.first).data)
+        #expect(request.images.count == 1 && picture.width == asked.width && picture.height == asked.height)
+        guard case .string(let encoded)? = request.metaData[Fibo2MetaKeys.mask] else {
+            Issue.record("no mask in metaData"); return
+        }
+        let hole = try Fibo2RGBImage.read(data: try #require(Data(base64Encoded: encoded)))
+        #expect(hole.width == asked.width && hole.height == asked.height)
+        // The square is still where it was, in proportion: white at its centre, black at the frame's.
+        func value(_ fx: Double, _ fy: Double) -> UInt8 { hole.rgb[(Int(fy * Double(hole.height)) * hole.width + Int(fx * Double(hole.width))) * 3] }
+        #expect(value(0.375, 0.375) > 250 && value(0.75, 0.75) < 5)
+        let prepared = Fibo2ImagePrep.prepare(images: [picture], mask: Fibo2ImagePrep.luma(hole), width: asked.width, height: asked.height)
+        #expect(prepared.width == asked.width && prepared.height == asked.height)
+        let centre = (Int(0.375 * Double(asked.height)) * asked.width + Int(0.375 * Double(asked.width))) * 3
+        #expect(Array(prepared.crops[0].rgb[centre..<(centre + 3)]) == [128, 128, 128])
+    }
+
+    @Test func aMaskedEditWithoutASizeKeepsThePicturesOwn() throws {
+        let input = try #require(orientedPixelSize(of: Self.fox))
+        let own = try plan(input)
+        let call = try #require(try edit(.dev).calls(job("image.edit", text: ("instruction", "a red mug"), images: [Self.fox],
+                                                         mask: try maskFile(width: input.0, height: input.1))).first)
+        let request = try #require(call.request as? IEditRequest)
+        #expect(request.width == own.width && request.height == own.height)
+        // Not the trained size for its aspect ratio, which an edit without a mask reports.
+        #expect(abs(Double(own.width) / Double(own.height) - Double(input.0) / Double(input.1)) < 0.02 * Double(input.0) / Double(input.1))
+    }
+
+    /// A picture under the model's smallest size is drawn larger at its own aspect ratio, not refused.
+    @Test func aMaskedEditOfASmallPictureIsDrawnLarger() throws {
+        #expect(MaskedEdit.atLeastTheMinimum((300, 200)) == (336, 224))
+        #expect(MaskedEdit.atLeastTheMinimum((200, 200)) == (256, 256))
+        #expect(MaskedEdit.atLeastTheMinimum((1000, 48)).0 * MaskedEdit.atLeastTheMinimum((1000, 48)).1 >= minPixels)
+        #expect(MaskedEdit.atLeastTheMinimum((496, 288)) == (496, 288) && MaskedEdit.atLeastTheMinimum((4000, 3000)) == (4000, 3000))
+        for small in [(300, 200), (200, 200), (120, 400), (1000, 48)] {
+            let fitted = try plan(MaskedEdit.atLeastTheMinimum(small))
+            #expect(Fibo2Envelope.violation(width: fitted.width, height: fitted.height, imageCount: 1) == nil)
+        }
+    }
+
+    @Test func aMaskedEditRefusesWhatItCantRun() throws {
+        let input = try #require(orientedPixelSize(of: Self.fox))
+        let mask = try maskFile(width: input.0, height: input.1)
+        // Two pictures, a mask of another size, a mask that isn't a picture.
+        #expect(throws: GPPError.self) {
+            try edit(.editTurbo).calls(job("image.edit", text: ("instruction", "x"), images: [Self.fox, Self.fox], mask: mask))
+        }
+        #expect(throws: GPPError.self) {
+            try edit(.editTurbo).calls(job("image.edit", text: ("instruction", "x"), images: [Self.fox],
+                                           mask: try maskFile(width: input.0 / 2, height: input.1 / 2)))
+        }
+        let junk = FileManager.default.temporaryDirectory.appending(path: "fibo2-junk-\(UUID().uuidString).png")
+        try Data("not a picture".utf8).write(to: junk)
+        #expect(throws: GPPError.self) {
+            try edit(.editTurbo).calls(job("image.edit", text: ("instruction", "x"), images: [Self.fox], mask: junk))
+        }
+    }
+
+    /// An image.edit with no mask is the edit it was: the picture's own bytes, no size, no mask key.
+    @Test func anEditWithoutAMaskIsUnchanged() throws {
+        let call = try #require(try edit(.editTurbo).calls(job("image.edit", text: ("instruction", "make it night"),
+                                                               images: [Self.fox])).first)
+        let request = try #require(call.request as? IEditRequest)
+        #expect(request.width == nil && request.height == nil && request.metaData.isEmpty)
+        #expect(request.images.map(\.data) == [try Data(contentsOf: Self.fox)])
+        let input = try #require(orientedPixelSize(of: Self.fox))
+        let trained = Fibo2ImagePrep.imageSize(aspectRatio: Double(input.0) / Double(input.1))
+        #expect(call.effective["size"] == ["width": .int(Int64(trained.width)), "height": .int(Int64(trained.height))])
+    }
+
+    /// The package wraps a typed instruction in the same JSON the `edit_instruction` form gives: the model reads one text.
+    @Test func aTypedInstructionAndItsJSONFormReachTheModelAsTheSameText() {
+        let typed = Fibo2Prompt.shape("Place a red mug in the masked area.", imageCount: 1)
+        let json = Fibo2Prompt.shape(#"{"edit_instruction":"Place a red mug in the masked area."}"#, imageCount: 1)
+        #expect(typed == json)
+    }
+
     @Test func editTurboHasNoGuidanceAndItsOwnSteps() throws {
         let turbo = try Shared(job("image.edit", ["negative_prompt": "blurry"], model: ["x-fibo2.guidance": 7]),
                                model: .editTurbo, counted: false)
@@ -120,7 +222,8 @@ import Testing
 
     @Test func theManifestOffersThreeNamedOnlyNonCommercialModels() throws {
         let manifest = try fibo2Plugin.manifest()
-        #expect(manifest.version == "0.3.1" && manifest.minGaea == "1.9.0")
+        // An older Gaea ignores `masked_edit` and keeps the models off fill and extend, so the floor stays.
+        #expect(manifest.version == "0.4.0" && manifest.minGaea == "1.9.0")
         #expect(manifest.models.map(\.id) == ["fibo-2-dev", "fibo-2-edit-turbo", "rmbg-3"])
         for model in manifest.models {
             #expect(model.lanes.map(\.id) == ["bf16", "int8", "int4"] && model.lanes[0].default)
@@ -154,9 +257,12 @@ import Testing
         }
         #expect(manifest.offers[1].limits?.maxImages == 5 && manifest.offers[2].limits?.maxImages == 5)
         #expect(manifest.offers[0].model["speed_class"] == "slow" && manifest.offers[2].model["speed_class"] == "standard")
-        // The edit crops to a trained aspect ratio, so Gaea keeps both models off fill and extend (GPP-1 §4.3).
+        // The edit crops to a trained aspect ratio, so Gaea keeps both models off the marker route; fill and extend
+        // go through the models' own mask on Gaea 1.11.0 (GPP-1 §4.3, AB-A-0353).
         #expect(manifest.offers[0].supports == nil)
-        #expect(manifest.offers[1].supports == ["image_to_image": true] && manifest.offers[2].supports == ["image_to_image": true])
+        for offer in manifest.offers[1...2] {
+            #expect(offer.supports == ["image_to_image": true, "masked_edit": true])
+        }
         // The matte takes a picture of any size and one option.
         let matte = manifest.offers[3]
         #expect(matte.supports == nil && matte.limits?.maxImages == 1 && matte.limits?.maxPixels == 8192 * 8192)

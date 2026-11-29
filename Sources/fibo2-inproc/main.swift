@@ -11,10 +11,13 @@ import MLXToolKit
 //
 //   fibo2-inproc [--model fibo-2-dev | fibo-2-edit-turbo | rmbg-3] [--lane bf16 | int8 | int4] [--prompt <text | @file>]
 //                [--negative <text | @file>] [--width 1024] [--height 1024] [--steps <the model's>] [--guidance 5]
-//                [--seed 42] [--no-text-images] [--image <png> ...] [--models-root <dir>] [--out <png>] [--runs 1]
+//                [--seed 42] [--no-text-images] [--image <png> ...] [--mask <png>] [--models-root <dir>] [--out <png>]
+//                [--runs 1]
 //
 // --image (repeatable, 1–5) makes it an image.edit with the prompt as the instruction; without --width and --height
 // the package draws at the size trained for the first image's aspect ratio, as in the worker.
+// --mask (with one --image; a PNG its size, white = redraw) makes it the worker's masked edit: the picture and the mask
+// stretched to the size asked, or to the picture's own fitted to the envelope (Fibo2Plugin's MaskedEdit).
 // With --model rmbg-3 one --image makes it an image.matte: --seed (default 0; x-fibo2.seed) and --binary are its only options, and
 // --out gets the grey matte.
 
@@ -62,6 +65,7 @@ let seed = UInt64(option("--seed") ?? "") ?? (isMatte ? 0 : 42)
 let binary = flag("--binary")
 let textImages = !flag("--no-text-images")
 let imagePaths = options("--image")
+let maskPath = option("--mask")
 let outPath = option("--out")
 let runs = Int(option("--runs") ?? "") ?? 1
 let modelsRoot = URL(fileURLWithPath: option("--models-root")
@@ -70,6 +74,7 @@ let isEdit = !imagePaths.isEmpty
 guard imagePaths.count <= maxImages else { fail("--image takes 1–\(maxImages) images") }
 guard isEdit || model.generates else { fail("\(model.title) needs --image") }
 guard !isMatte || imagePaths.count == 1 else { fail("\(model.title) mattes one --image") }
+guard maskPath == nil || (imagePaths.count == 1 && !isMatte) else { fail("--mask takes one --image") }
 
 // The worker's size: the asked one fitted to the envelope; else 1024² (generate) or the package's choice (edit).
 var size: (Int?, Int?) = (nil, nil)
@@ -108,6 +113,13 @@ let images = try imagePaths.map { path in
 let engineRequest: any CapabilityRequest
 if isMatte {
     engineRequest = MatteCall(kind: binary ? .binary : .softAlpha, seed: seed).request(images[0])
+} else if let maskPath {
+    let masked = try MaskedEdit(picture: images[0].data, mask: try Data(contentsOf: URL(fileURLWithPath: maskPath)),
+                                asked: width.flatMap { w in height.map { (w, $0) } })
+    var maskedRequest = request
+    (maskedRequest.width, maskedRequest.height, maskedRequest.mask) = (masked.size.width, masked.size.height, masked.mask)
+    engineRequest = maskedRequest.edit([masked.image])
+    result["masked"] = true
 } else if isEdit {
     engineRequest = request.edit(images)
 } else {

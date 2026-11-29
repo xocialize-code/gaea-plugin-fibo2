@@ -14,6 +14,8 @@ import MLXToolKit
 //     classifier-free guidance 5, two DiT passes a step.
 //   - fibo-2-edit-turbo (0.2.0): instruction editing only, distilled from Dev to 4 steps without guidance.
 // Both read structured JSON captions (Bria's VGL); a short description or a plain instruction works too.
+// A masked edit (0.4.0): an image.edit with a `mask` input is the models' trained masked edit of one picture, which
+// is how Gaea 1.11.0 runs image.fill and image.extend for an offer that says `masked_edit` (AB-A-0353).
 //   - rmbg-3 (0.3.0): Bria's RMBG 3.0, Edit Turbo fine-tuned and distilled to render an alpha matte. image.matte
 //     only: one fixed instruction, 4 steps, no prompt and no options but a seed (`x-fibo2.seed`, 0.3.1).
 //
@@ -124,9 +126,11 @@ public struct Fibo2Request: Sendable {
     public var seed: UInt64
     /// `Fibo2MetaKeys.textImages`: false skips drawing the caption's texts for Qwen3-VL.
     public var textImages: Bool
+    /// A masked edit's mask (`Fibo2MetaKeys.mask`): a PNG the size of the one image, white = the region to redraw.
+    public var mask: Data?
 
     public init(prompt: String, negative: String? = nil, width: Int?, height: Int?, steps: Int = defaultSteps,
-                guidance: Double = defaultGuidance, seed: UInt64, textImages: Bool = true) {
+                guidance: Double = defaultGuidance, seed: UInt64, textImages: Bool = true, mask: Data? = nil) {
         self.prompt = prompt
         self.negative = negative
         self.width = width
@@ -135,10 +139,15 @@ public struct Fibo2Request: Sendable {
         self.guidance = guidance
         self.seed = seed
         self.textImages = textImages
+        self.mask = mask
     }
 
     /// The package's per-request keys, only those the request sets.
-    public var metaData: MetaData { textImages ? [:] : [Fibo2MetaKeys.textImages: .bool(false)] }
+    public var metaData: MetaData {
+        var meta: MetaData = textImages ? [:] : [Fibo2MetaKeys.textImages: .bool(false)]
+        if let mask { meta[Fibo2MetaKeys.mask] = .string(mask.base64EncodedString()) }
+        return meta
+    }
 
     /// Image `index` of an image.generate, with seed + index.
     public func generate(index: Int = 0) -> T2IRequest {
@@ -193,9 +202,9 @@ struct Shared {
         seed = job.seed ?? UInt64.random(in: 0..<(1 << 31))
     }
 
-    func request(prompt: String, width: Int?, height: Int?) -> Fibo2Request {
+    func request(prompt: String, width: Int?, height: Int?, mask: Data? = nil) -> Fibo2Request {
         Fibo2Request(prompt: prompt, negative: negative, width: width, height: height, steps: steps, guidance: guidance,
-                     seed: seed, textImages: textImages)
+                     seed: seed, textImages: textImages, mask: mask)
     }
 
     func effective(width: Int, height: Int, model: Model = .dev, counted: Bool = true) -> [String: JSONValue] {
@@ -226,9 +235,72 @@ func generate() -> EngineOperation {
     }
 }
 
+let strengthIgnored = Warning(code: "param_ignored",
+                              message: "Fibo 2.0 edits by conditioning on the image from noise, so strength does nothing.",
+                              param: "strength")
+
+/// A masked edit as the package gets it (Gaea 1.11.0's `supports.masked_edit`, GPP-1 §4.3; AB-A-0353): the picture and
+/// its mask, both stretched to the output size, so the whole frame comes back and nothing is cropped.
+///
+/// The package scales one image to cover the output size and keeps the centre, which is right for an edit drawn at a
+/// trained size and wrong here: Gaea brings the result back to the picture's size and keeps it inside the mask, so a
+/// cropped frame lands shifted. The output is the size asked, or the picture's own fitted to the envelope; both are
+/// the picture's aspect ratio to within the 16 grid, so the stretch is a few pixels at most.
+public struct MaskedEdit: Sendable {
+    public var image: Image
+    /// A PNG the output's size, white = redraw. The package paints that region flat grey (128), as in training.
+    public var mask: Data
+    public var size: SizePlan
+
+    /// `picture` and `mask` are PNG or JPEG bytes of the same pixel size; `asked` is the job's size, if it has one.
+    public init(picture: Data, mask: Data, asked: (Int, Int)?) throws {
+        guard let source = try? Fibo2RGBImage.read(data: picture) else {
+            throw GPPError(.invalidRequest, "image.edit needs readable PNG or JPEG images.", detail: ["param": "images"])
+        }
+        guard let hole = try? Fibo2RGBImage.read(data: mask) else {
+            throw GPPError(.invalidRequest, "The mask has to be a readable PNG or JPEG.", detail: ["param": "mask"])
+        }
+        guard (hole.width, hole.height) == (source.width, source.height) else {
+            throw GPPError(.invalidRequest, "The mask is \(hole.width)×\(hole.height) and the picture "
+                + "\(source.width)×\(source.height): a mask has to be its picture's size.", detail: ["param": "mask"])
+        }
+        let size = try plan(MaskedEdit.atLeastTheMinimum(asked ?? (source.width, source.height)))
+        let fits = (size.width, size.height) == (source.width, source.height)
+        let stretched = fits ? source : source.resized(width: size.width, height: size.height, filter: .lanczos)
+        let stretchedHole = fits ? hole : hole.resized(width: size.width, height: size.height, filter: .lanczos)
+        do {
+            image = Image(format: .png, data: try stretched.pngData(), width: size.width, height: size.height)
+            self.mask = try stretchedHole.pngData()
+        } catch {
+            throw GPPError(.internal, "Couldn't encode the picture for a masked edit.")
+        }
+        self.size = size
+    }
+
+    /// A size under the model's smallest (256² of area, 64 px a side) is drawn larger, at the grid size of the nearest
+    /// aspect ratio: a fill of a small picture runs, and Gaea brings the result back to the picture's size. A size
+    /// the model can draw comes back as it is.
+    static func atLeastTheMinimum(_ size: (Int, Int)) -> (Int, Int) {
+        guard size.0 > 0, size.1 > 0, size.0 * size.1 < minPixels || min(size.0, size.1) < minSide else { return size }
+        let aspect = Double(size.0) / Double(size.1)
+        var best: (error: Double, area: Int, size: (Int, Int))?
+        for width in stride(from: minSide, through: 2048, by: grid) {
+            for height in stride(from: minSide, through: 2048, by: grid) where width * height >= minPixels && width * height <= 2 * minPixels {
+                let error = abs(Double(width) / Double(height) / aspect - 1)
+                if best == nil || (error, width * height) < (best!.error, best!.area) { best = (error, width * height, (width, height)) }
+            }
+        }
+        return best?.size ?? size
+    }
+}
+
 /// MES image.edit: an instruction edit of 1–5 images, named in the instruction in order (<image_1>, <image_2>). One
 /// output, drawn from noise. Without a size it is the size Fibo 2.0 was trained at for the first image's aspect ratio
 /// (about one megapixel), so the first image is cropped to that ratio, not stretched.
+///
+/// With a `mask` input (one PNG the picture's size, white = redraw) it is the model's trained masked edit of one
+/// picture: Gaea's image.fill and image.extend for a model whose offer says `masked_edit`. The whole frame comes back
+/// at the size asked, or at the picture's own (`MaskedEdit`).
 func edit(_ model: Model = .dev) -> EngineOperation {
     EngineOperation("image.edit", outputNames: ["image": "image"]) { job in
         guard let instruction = try job.text("instruction") ?? job.text("prompt"), !instruction.isEmpty else {
@@ -244,6 +316,24 @@ func edit(_ model: Model = .dev) -> EngineOperation {
             throw GPPError(.invalidRequest, "\(model.title): \(problem).", detail: ["param": "instruction"])
         }
         var shared = try Shared(job, model: model, counted: false)
+        if let maskURL = job.input("mask") {
+            guard references.count == 1 else {
+                throw GPPError(.invalidRequest, "A masked edit takes one image; got \(references.count).",
+                               detail: ["param": "images"])
+            }
+            guard let picture = try? Data(contentsOf: references[0]), let mask = try? Data(contentsOf: maskURL) else {
+                throw GPPError(.invalidRequest, "image.edit needs readable PNG or JPEG images.")
+            }
+            let masked = try MaskedEdit(picture: picture, mask: mask, asked: try requestedSize(job))
+            if let warning = masked.size.warning { shared.warnings.insert(warning, at: 0) }
+            if job.param("strength") != nil { shared.warnings.append(strengthIgnored) }
+            let request = shared.request(prompt: instruction, width: masked.size.width, height: masked.size.height,
+                                         mask: masked.mask)
+            return [EngineCall(request.edit([masked.image]),
+                               effective: shared.effective(width: masked.size.width, height: masked.size.height,
+                                                           model: model, counted: false),
+                               warnings: shared.warnings)]
+        }
         var width: Int?, height: Int?
         let made: (Int, Int)
         if let asked = try requestedSize(job) {
@@ -263,11 +353,7 @@ func edit(_ model: Model = .dev) -> EngineOperation {
                         + "trained at for the image's aspect ratio, about one megapixel.", param: "size"), at: 0)
             }
         }
-        if job.param("strength") != nil {
-            shared.warnings.append(Warning(code: "param_ignored",
-                                           message: "Fibo 2.0 edits by conditioning on the image from noise, so strength does nothing.",
-                                           param: "strength"))
-        }
+        if job.param("strength") != nil { shared.warnings.append(strengthIgnored) }
         let images = try references.indices.map { try job.image(name, index: $0) }
         let request = shared.request(prompt: instruction, width: width, height: height)
         return [EngineCall(request.edit(images),
@@ -397,12 +483,13 @@ let matteOfferModel: JSONValue = [
 
 let limits = PluginManifest.Limits(maxPixels: maxPixels, minSide: minSide, sizeMultiple: grid)
 let editLimits = PluginManifest.Limits(maxPixels: maxPixels, minSide: minSide, sizeMultiple: grid, maxImages: maxImages)
-/// Fibo 2.0's edit redraws the picture at the size it was trained at for the first image's aspect ratio, which crops
-/// that image to the ratio. So it can't paint a marked region of a picture in place: Gaea brings a fill's result back
-/// to the picture's size and composites it through the mask, and a cropped result lands shifted (GPP-1 §4.3, as Gaea
-/// widened it for this case; AB-A-0297). Gaea reads this and keeps both models off image.fill and image.extend.
-/// image.edit itself is unaffected. Drop it if the package ever returns the whole frame at the size asked.
-let imageToImage = ["image_to_image": true]
+/// What the `image.edit` offers say beyond an edit (GPP-1 §4.3):
+///   - `image_to_image`: Fibo 2.0's edit redraws the picture at the size it was trained at for the first image's
+///     aspect ratio, which crops that image to the ratio. So it can't paint a marked region in place, and Gaea keeps
+///     the models off the marker route: image.erase, and fill and extend on a Gaea before 1.11.0 (AB-A-0297).
+///   - `masked_edit` (0.4.0; Gaea 1.11.0, AB-A-0353): the model takes a mask of its own. Gaea then runs image.fill and
+///     image.extend through `edit`'s masked path, which returns the whole frame. An older Gaea ignores the key.
+let editSupports = ["image_to_image": true, "masked_edit": true]
 
 /// The MES extensions a model's offers name. Edit Turbo has no guidance.
 func params(_ model: Model) -> JSONValue {
@@ -434,9 +521,10 @@ let captionNote = "The model reads structured JSON captions (Bria's VGL, docs.br
     + "background_setting, lighting, aesthetics, photographic_characteristics, style_medium, and text_render "
     + "[{text, location, …}] for text to draw. A short plain description works too, with less control. "
 
-let editNote = "Instruction editing of 1–5 images, named in order as <image_1>, <image_2>. The instruction goes as typed, or "
-    + "as JSON with edit_instruction and the result's caption under structured_caption. Drawn from noise at the size "
+let editNote = "Instruction editing of 1–5 images, named in order as <image_1>, <image_2>. The instruction is plain text, or "
+    + "JSON with edit_instruction and the result's caption under structured_caption. Drawn from noise at the size "
     + "trained for the first image's aspect ratio (about one megapixel, cropped to that ratio); strength does nothing. "
+    + "Fill and extend naming this model run through its own trained mask (Gaea 1.11.0), the prompt as typed. "
 
 func offerModel(_ model: Model, edit: Bool) -> JSONValue {
     let use: String
@@ -465,7 +553,7 @@ func offerModel(_ model: Model, edit: Bool) -> JSONValue {
 
 public let fibo2Plugin = GaeaPluginDefinition(
     id: "com.xocialize.gaea.fibo2",
-    version: "0.3.1",
+    version: "0.4.0",
     minGaea: "1.9.0",
     team: "CFZS6RXUCP",
     repo: "https://github.com/xocialize-code/gaea-plugin-fibo2",
@@ -489,9 +577,9 @@ public let fibo2Plugin = GaeaPluginDefinition(
         PluginManifest.Offer(operation: "image.generate", profile: "image", model: offerModel(.dev, edit: false),
                              params: params(.dev), defaults: ["count": 1], limits: limits),
         PluginManifest.Offer(operation: "image.edit", profile: "image", model: offerModel(.dev, edit: true),
-                             params: params(.dev), limits: editLimits, supports: imageToImage),
+                             params: params(.dev), limits: editLimits, supports: editSupports),
         PluginManifest.Offer(operation: "image.edit", profile: "image", model: offerModel(.editTurbo, edit: true),
-                             params: params(.editTurbo), limits: editLimits, supports: imageToImage),
+                             params: params(.editTurbo), limits: editLimits, supports: editSupports),
         PluginManifest.Offer(operation: "image.matte", profile: "image", model: matteOfferModel, params: matteParams,
                              limits: matteLimits),
     ])

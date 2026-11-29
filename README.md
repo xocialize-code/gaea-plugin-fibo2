@@ -37,8 +37,12 @@ and a notice, so a user sees the terms before using it. This is a plugin, not a 
   reaches the model. Gaea reports the caption in `effective.prompt`, with `prompt_rewritten`. A prompt that is already
   JSON goes as typed, and `off` sends the text as typed. The rewrite takes about a minute and a half. The worker
   itself never rewrites a prompt.
-- **Edit instructions** go as typed: through Gaea, prompt enhance doesn't rewrite an edit instruction yet. Or send
-  JSON with `edit_instruction` and the result's caption under `structured_caption`.
+- **Edit instructions.** Through Gaea 1.11.0 or later with prompt-enhance 0.2.0 or later, an edit instruction for
+  `fibo-2-dev` under `prompt_enhance` `auto` or `on` is rewritten into `{"edit_instruction": …}`, and Gaea reports it
+  in `effective.instruction` with `prompt_rewritten`. On a Gaea before 1.11.0, with prompt-enhance before 0.2.0, with
+  `off`, and for `fibo-2-edit-turbo`, the instruction goes as typed. Or send JSON yourself, with `edit_instruction`
+  and the result's caption under `structured_caption`. The worker wraps a typed instruction in the same
+  `edit_instruction` JSON before the model reads it, so the two forms differ only in their wording.
 - **Sizes.** Multiples of 16, at most about 1.1 megapixels: the area the model was trained at (1024×1024, 1424×800,
   1248×832). A larger size is scaled down and reported `size_snapped`. An edit without a size is drawn at the size
   trained for the first image's aspect ratio, so that image is cropped to the ratio, not stretched.
@@ -51,12 +55,21 @@ and a notice, so a user sees the terms before using it. This is a plugin, not a 
   - `x-fibo2.guidance` (Dev only; 1–10, default 5; 1 turns guidance off and halves the time);
   - `x-fibo2.text_images` (default true): draw each `text_render` text and show it to the text encoder, as the
     model's training did.
-- **Not on fill or extend** (0.2.1). Gaea runs those with an edit model by marking the region and compositing the
-  result back at the picture's size. Fibo 2.0's edit redraws the picture at a trained size and crops the first image
-  to that aspect ratio, so its result wouldn't line up, and both `image.edit` offers say so
-  (`supports.image_to_image`). `image.edit` itself is unaffected.
-- **Not offered:** masked edits as an input (MES `image.edit` has no mask; the package takes one, see fibo2-swift,
-  and Gaea is adding a route for it), LoRA adapters, and the model card's style presets.
+- **Fill and extend** (0.4.0, through Gaea 1.11.0 or later). Fibo 2.0 was trained on masked edits: the region
+  painted flat grey, and an instruction that says what goes there. Both `image.edit` offers say so
+  (`supports.masked_edit`), and Gaea then runs `image.fill` and `image.extend` naming one of the models through that
+  mask, not through its marker. The worker gets the picture, a `mask` (white is the region to redraw) and the
+  prompt as the instruction, and returns the whole frame at the size Gaea asks, stretched to the model's 16 grid and
+  not cropped. Gaea keeps the result inside the mask. Named-only still holds: a fill that names no model goes to
+  Gaea's own choice.
+  - A fill's prompt goes as typed ("a small red bird"); fill and extend aren't rewritten by prompt enhance, and
+    don't need to be.
+  - On a Gaea before 1.11.0 the models stay off fill and extend, as since 0.2.1: their plain edit redraws the picture
+    at a trained size and crops the first image to that ratio (`supports.image_to_image`), so it can't paint a marked
+    region in place. `image.erase` stays off on every Gaea for the same reason.
+  - Over GPP directly, an `image.edit` with a `mask` input is that masked edit of one picture; without one it is the
+    edit it always was.
+- **Not offered:** LoRA adapters, and the model card's style presets.
 
 ## RMBG 3.0: background removal
 
@@ -185,8 +198,9 @@ CHECK_MODELS_ROOT=<a models root holding briaai/Fibo-2.0-dev> scripts/check-plug
 
 `check-plugin.sh` generates one 512² image with the int8 lane in 8 steps, with every `.build` folder hidden so MLX
 can find its metallib only inside the bundle. When the root also holds `briaai/RMBG-3.0`, it then mattes the fox
-fixture with `rmbg-3` and `x-fibo2.seed` 7, and checks that seed 7 is the one that ran. A control then shows that
-the bare worker, outside the bundle, can't.
+fixture with `rmbg-3` and `x-fibo2.seed` 7, and checks that seed 7 is the one that ran. When it holds
+`briaai/Fibo-2.0-edit-turbo`, it runs a masked `image.edit` of the fox with `fibo-2-edit-turbo` at 320×256 and checks
+that the whole frame came back at that size. A control then shows that the bare worker, outside the bundle, can't.
 `scripts/release.sh` builds, checks, notarizes with the fleet's `mlx-notary` profile, and publishes the GitHub release.
 See the [demo plugin](https://github.com/xocialize-code/gaea-plugin-demo) for signing, notarization and CI secrets.
 

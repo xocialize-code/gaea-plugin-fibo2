@@ -7,7 +7,9 @@
 #      configure → prepare Fibo 2.0 Dev int8 → image.generate (a 512² image, seed 42, 8 steps) → memory.query →
 #      shutdown, against the weights already in the models root (CHECK_MODELS_ROOT); then, when that root also holds
 #      briaai/RMBG-3.0, an image.matte of the fox fixture with rmbg-3 and x-fibo2.seed 7, sent as a model param the
-#      way Gaea sends a request's extensions, and reported back in effective;
+#      way Gaea sends a request's extensions, and reported back in effective; and, when it holds
+#      briaai/Fibo-2.0-edit-turbo, a masked image.edit of the fox with fibo-2-edit-turbo: the picture and a `mask`
+#      input as Gaea 1.11.0 sends a fill, at 320×256, which the worker must return whole (stretched, not cropped);
 #   2. tools/validate.py --transcript on the session it wrote;
 #   3. a control: the same worker binary outside its bundle must NOT find a metallib.
 #
@@ -79,6 +81,22 @@ if [[ -d "$MODELS/models--briaai--RMBG-3.0" ]]; then
   python3 $SPEC/tools/validate.py --transcript $ROOT/dist/check-matte-session.gpp
 else
   step "no briaai/RMBG-3.0 under $MODELS: image.matte not driven"
+fi
+
+# A masked edit, when the models root holds Edit Turbo: what Gaea 1.11.0 sends for an image.fill naming the model
+# (GPP-1 §4.3 `masked_edit`). 320×256 is not the fox's square, so a worker that cropped would say so in its size.
+if [[ -d "$MODELS/models--briaai--Fibo-2.0-edit-turbo" ]]; then
+  step "drive a masked image.edit (fibo-2-edit-turbo) over GPP"
+  $TOOLS/gaea-plugin-check $B --operation image.edit --model fibo-2-edit-turbo --lane int8 \
+    --input images=$ROOT/Tests/Fixtures/fox.png --input mask=$ROOT/Tests/Fixtures/fox-mask.png \
+    --text "instruction=a small red bird" --params '{"size":{"width":320,"height":256}}' --seed 42 \
+    --models-root "$MODELS" --budget ${CHECK_BUDGET:-64000000000} --timeout 600 --session $ROOT/dist/check-masked-session.gpp | tee $ROOT/dist/check-masked.log
+  grep -q '"media_type":"image/png"' $ROOT/dist/check-masked.log || { print -u2 "the masked image.edit returned no PNG"; exit 1 }
+  grep -q '"size":{"height":256,"width":320}' $ROOT/dist/check-masked.log \
+    || { print -u2 "the masked image.edit didn't run at the size asked (320×256)"; exit 1 }
+  python3 $SPEC/tools/validate.py --transcript $ROOT/dist/check-masked-session.gpp
+else
+  step "no briaai/Fibo-2.0-edit-turbo under $MODELS: the masked image.edit not driven"
 fi
 
 step "control: the bare worker, outside its bundle, must not find a metallib"
